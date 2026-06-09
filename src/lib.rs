@@ -278,7 +278,18 @@ fn dtft_power_normalized(
 /// Evaluate a FIR stage |H(f)|² via DTFT at given frequencies.
 ///
 /// Coefficients are DC-normalized (matching evalresp behavior).
-/// Symmetry expansion: Even mirrors coefficients, Odd mirrors with negation.
+///
+/// SEED FIR symmetry codes "B" (`Odd`) and "C" (`Even`) both describe
+/// **symmetric** (linear-phase) filters — only the first half of the taps is
+/// stored and the full filter is reconstructed by mirroring WITHOUT negation.
+/// They differ only in the total tap count's parity:
+/// - `Even` (C): even total length — mirror the full listed half: `[a,b] → [a,b,b,a]`.
+/// - `Odd` (B): odd total length — the last listed tap is the center, so mirror
+///   the half EXCLUDING the center: `[a,b,c] → [a,b,c,b,a]`.
+///
+/// (There is no antisymmetric/negated FIR in the SEED standard; negating the
+/// `Odd` mirror collapses the coefficient sum to a ~1e-17 float residual, which
+/// blows up the `1/sum²` DC normalization and floors the resulting PSD.)
 fn eval_fir(fir: &FIR, stage_gain: f64, sample_rate: f64, freqs: &[f64]) -> Vec<f64> {
     match fir.symmetry {
         Symmetry::None => {
@@ -291,7 +302,8 @@ fn eval_fir(fir: &FIR, stage_gain: f64, sample_rate: f64, freqs: &[f64]) -> Vec<
         }
         Symmetry::Odd => {
             let mut full = fir.numerator_coefficients.clone();
-            full.extend(fir.numerator_coefficients.iter().rev().map(|c| -c));
+            // Mirror without negation, skipping the center tap (last listed).
+            full.extend(fir.numerator_coefficients.iter().rev().skip(1).copied());
             dtft_power_normalized(&full, stage_gain, sample_rate, freqs)
         }
     }
@@ -1017,6 +1029,57 @@ mod tests {
                 freqs[i]
             );
         }
+    }
+
+    // -- FIR symmetry expansion (SEED B/C are both SYMMETRIC) --
+
+    #[test]
+    fn test_fir_symmetry_odd_is_symmetric_not_negated() {
+        // SEED symmetry "B" (Odd) = odd-length SYMMETRIC linear-phase FIR.
+        // Only the first half + the center tap are listed; the full filter
+        // mirrors the first half (EXCLUDING the center) WITHOUT negation:
+        //   listed [c0, c1, c2(center)]  ->  full [c0, c1, c2, c1, c0]
+        // A negated/antisymmetric expansion makes the coefficient sum collapse
+        // to a ~1e-17 floating-point residual, so the DC normalization
+        // (1/sum²) explodes and the deconvolved PSD floors to -200 dB.
+        let units = || stationxml_rs::Units {
+            name: "COUNTS".into(),
+            description: None,
+        };
+        let fir_odd = FIR {
+            input_units: units(),
+            output_units: units(),
+            symmetry: Symmetry::Odd,
+            numerator_coefficients: vec![0.1, 0.2, 0.4],
+        };
+        // Explicit, fully-listed equivalent (what evalresp/ObsPy reconstruct).
+        let fir_ref = FIR {
+            input_units: units(),
+            output_units: units(),
+            symmetry: Symmetry::None,
+            numerator_coefficients: vec![0.1, 0.2, 0.4, 0.2, 0.1],
+        };
+
+        let sample_rate = 100.0;
+        let freqs = [0.0, 1.0, 5.0, 20.0, 40.0];
+        let got = eval_fir(&fir_odd, 1.0, sample_rate, &freqs);
+        let want = eval_fir(&fir_ref, 1.0, sample_rate, &freqs);
+
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            let rel = ((g - w) / w.max(1e-30)).abs();
+            assert!(
+                rel < 1e-9,
+                "Odd-symmetry FIR must equal its explicit symmetric expansion \
+                 at bin {i} (f={:.1}): got {g:.6e}, want {w:.6e}, rel_err={rel:.2e}",
+                freqs[i]
+            );
+        }
+        // A normalized symmetric low-pass must have |H(DC)|² ≈ gain² = 1.
+        assert!(
+            (got[0] - 1.0).abs() < 1e-9,
+            "DC gain² must be ~1 for a normalized symmetric FIR, got {}",
+            got[0]
+        );
     }
 
     // -- Full PSD (PAZ only) --
